@@ -1,0 +1,10 @@
+# makepkg work directories and archives
+/src/
+/pkg/
+*.pkg.tar*
+*.src.tar*
+
+# Machine-local firmware and boot images
+/firmware-logo.*
+*.efi
+/initramfs*.img
