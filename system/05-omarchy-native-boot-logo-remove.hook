@@ -1,0 +1,10 @@
+[Trigger]
+Type = Package
+Operation = Remove
+Target = omarchy-native-boot-logo
+
+[Action]
+Description = Restoring and verifying the stock Omarchy boot splash before removal...
+When = PreTransaction
+Exec = /usr/bin/omarchy-native-boot-logo disable
+AbortOnFail

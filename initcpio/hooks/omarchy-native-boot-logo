@@ -1,0 +1,19 @@
+#!/usr/bin/ash
+
+run_latehook() {
+  # After the stock latehook: do not decorate the session on a text-only,
+  # skipped or failed splash boot. /run, unlike the initramfs, survives pivot.
+  [ -f /run/omarchy-splash/ready ] && [ -s /run/omarchy-splash/session.pid ] || return 0
+  local src=/usr/lib/omarchy-splash/ui dest=/run/omarchy-native-boot-logo tmp file
+  [ ! -e "$dest" ] || return 0
+  tmp=$(mktemp -d /run/.native-boot.XXXXXX) || return 0
+  for file in NativeBootFace.qml firmware-logo.bmp startup-cover.qml stock.sha256; do
+    if ! cp "$src/$file" "$tmp/$file" || ! chmod 0644 "$tmp/$file"; then
+      rm -rf "$tmp"
+      return 0
+    fi
+  done
+  if ! chmod 0755 "$tmp" || ! mv "$tmp" "$dest"; then
+    rm -rf "$tmp"
+  fi
+}

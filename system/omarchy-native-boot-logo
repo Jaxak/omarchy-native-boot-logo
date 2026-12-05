@@ -1,0 +1,520 @@
+#!/usr/bin/python -I
+"""Manage the splash on an already bootable Omarchy UKI installation."""
+import contextlib
+import fcntl
+import filecmp
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+NAME = 'omarchy-native-boot-logo'
+CONF = Path('/etc/mkinitcpio.conf.d') / f'zz-{NAME}.conf'
+DROPIN = f'''# Managed by {NAME}. Do not replace the stock splash or encrypt hook.
+if [[ " ${{HOOKS[*]}} " == *' omarchy-splash '* && " ${{HOOKS[*]}} " != *' {NAME} '* ]]; then
+  HOOKS+=({NAME})
+fi
+'''.encode()
+STOCK = Path('/usr/share/omarchy/default/splash')
+ASSETS = Path('/usr/share') / NAME
+STATE = Path('/var/lib') / NAME
+REQUESTED = STATE / 'requested'
+STORE = Path('/var/lib/omarchy/boot')
+GUID = '4a67b082-0a4c-41cf-b6c7-440b29bb8c4f'
+UI = 'usr/lib/omarchy-splash/ui/'
+SKIN = ('NativeBootFace.qml', 'firmware-logo.bmp', 'startup-cover.qml', 'stock.sha256')
+RUNTIME = 'hooks/' + NAME
+ENV = {'PATH': '/usr/bin:/usr/share/omarchy/bin', 'HOME': '/root', 'LANG': 'C', 'LC_ALL': 'C'}
+
+
+class Refusal(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def command(*args, capture=False, check=True, extra=None, **kwargs):
+    with subprocess.Popen(args, env=ENV | (extra or {}), start_new_session=True,
+                          stdout=subprocess.PIPE if capture else None, **kwargs) as proc:
+        try:
+            stdout, stderr = proc.communicate()
+        except BaseException:
+            # Killing only the wrapper can leave mkinitcpio or its publisher writing after rollback.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+        result = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+        if check:
+            result.check_returncode()
+        return result
+
+
+def output(*args):
+    return command(*args, capture=True).stdout.decode().strip()
+
+
+def trusted(path, *, symlink=False):
+    """Never follow an unexpected link or stage data through a writable parent."""
+    for p in (*reversed(path.parents), path):
+        s = p.lstat()
+        if symlink and p == path and stat.S_ISLNK(s.st_mode):
+            require(s.st_uid == 0, f'untrusted link: {p}')
+            return
+        require(s.st_uid == 0 and not s.st_mode & 0o022 and not stat.S_ISLNK(s.st_mode),
+                f'not a trusted root-owned path: {p}')
+
+
+def present(path):
+    return path.exists() or path.is_symlink()
+
+
+def variable(name):
+    p = Path('/sys/firmware/efi/efivars') / f'{name}-{GUID}'
+    if not p.exists():
+        return ''
+    return p.read_bytes()[4:].decode('utf-16-le').rstrip('\0')
+
+
+def token(value, pattern, kind):
+    require(re.fullmatch(pattern, value), f'unknown {kind}; refusing to guess')
+    return value
+
+
+def settings(paths):
+    values = {}
+    for p in paths:
+        if present(p):
+            trusted(p)
+            for line in p.read_text().splitlines():
+                m = re.fullmatch(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)', line)
+                if m:
+                    values[m[1]] = m[2].removeprefix('"').removesuffix('"')
+    return values
+
+
+def kernels():
+    result = {}
+    for file in Path('/usr/lib/modules').glob('*/pkgbase'):
+        owner = command('pacman', '-Qqo', '--', file.parent / 'modules.builtin', capture=True,
+                        stderr=subprocess.DEVNULL, check=False)
+        if owner.returncode != 0:
+            continue  # kernel-modules-hook can retain modules of an uninstalled kernel
+        pkg = token(file.read_text().strip(), r'[a-z0-9][a-z0-9._+-]*', 'pkgbase')
+        require(owner.stdout.decode().strip() == pkg and pkg not in result, 'ambiguous kernel package ownership')
+        result[pkg] = file.parent / 'vmlinuz'
+    require(0 < len(result) <= 8, 'expected 1–8 installed, package-owned kernels')
+    return result
+
+
+class Targets:
+    def __init__(self, lock_env):
+        self.backend = output('omarchy-boot-backend', '--managed')
+        require(self.backend in ('limine', 'systemd-boot'), 'no single managed backend; finish any bootloader trial first')
+        self.systemd = self.backend == 'systemd-boot'
+        require(variable('LoaderInfo').lower().startswith(self.backend + ' '), 'booted loader differs from managed backend')
+        secure = Path('/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c').read_bytes()
+        require(len(secure) == 5 and secure[4] == 0, 'Secure Boot enabled or unknown; cannot verify the firmware trust chain')
+        require(output('findmnt', '-nro', 'FSROOT', '--mountpoint', '/') in ('/', '/@'), 'refusing to rebuild from a snapshot')
+        self.pkgs = kernels()
+        self.machine = token(Path('/etc/machine-id').read_text().strip(), r'[0-9a-f]{32}', 'machine ID')
+        parts = output('omarchy-boot-partitions').split('\t')
+        require(len(parts) == 2 and all(p in ('/efi', '/boot') for p in parts), 'unsupported ESP/boot partition layout')
+        self.esp, self.boot = map(Path, parts)
+        stub = variable('StubImageIdentifier').replace('\\', '/')
+        booted_device = variable('StubDevicePartUUID')
+        require(booted_device and booted_device.lower() == output('findmnt', '-nro', 'PARTUUID', '--mountpoint', self.boot).lower(),
+                'booted UKI is not on the discovered boot volume')
+        self.partuuid = token(booted_device.lower(), r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', 'partition GUID')
+        require(not variable('LoaderEntryOneShot') and not variable('LoaderEntryDefault'),
+                'clear the one-shot or persistent EFI entry override first')
+        self.prefix = 'omarchy-' + self.machine[:8] + '-'
+        if self.systemd:
+            phase = settings([STORE / 'state'])
+            require(phase.get('phase', 'active') == 'active' and phase.get('secure_boot') != 'enabled'
+                    and not present(STORE / 'restore/journal') and not present(STORE / 'pending-default'),
+                    'requires stable systemd-boot UKI mode; finish restores/transitions (Type 1 unsupported)')
+            require(not present(self.boot / ('omarchy-' + self.machine[:8])) and
+                    not list((self.boot / 'loader/entries').glob(self.prefix + '*.conf*')),
+                    'mixed Type 1 and UKI publications; reconcile with Omarchy first')
+            require(any(re.fullmatch(r'/EFI/Linux/' + re.escape(self.prefix + k) + r'-[0-9a-f]{12}\.efi', stub, re.I)
+                        for k in self.pkgs), 'booted UKI does not belong to an installed Omarchy kernel')
+            selected = variable('LoaderEntrySelected')
+            require(selected.casefold() == Path(stub).name.casefold(), 'booted snapshot, override or unknown systemd-boot profile')
+            command('omarchy-boot-sync', 'verify', extra=lock_env)
+        else:
+            require(self.esp == self.boot, 'split Limine boot volumes are unsupported')
+            require(variable('LoaderDevicePartUUID').lower() == self.partuuid, 'Limine and the UKI booted from different partitions')
+            loader = token(variable('LoaderImageIdentifier').replace('\\', '/'), r'/EFI/[\w.-]+/[\w.-]+\.([eE][fF][iI])', 'loader path')
+            require(not (self.esp / loader[1:]).with_name('limine.conf').exists(), 'Limine loader has a shadowing configuration')
+            etc = Path('/etc')
+            cfg = settings([*sorted(Path('/usr/share/limine-entry-tool.d').glob('*.conf')),
+                            etc / 'limine-entry-tool.conf', *sorted((etc / 'limine-entry-tool.d').glob('*.conf')),
+                            etc / 'default/limine'])
+            require(cfg.get('ESP_PATH', str(self.esp)) == str(self.esp) and cfg.get('BOOT_PATH', str(self.boot)) == str(self.boot)
+                    and cfg.get('ENABLE_UKI') == 'yes' and cfg.get('ENABLE_ENROLL_LIMINE_CONFIG') != 'yes'
+                    and not cfg.get('MKINITCPIO_UKI_OPTIONS') and not present(Path('/var/lib/limine/removed_kernels.list')),
+                    'requires stable Limine UKI mode without config enrollment, custom UKI options or pending removals')
+            # No unsigned/custom config selection or legacy kernel tree for the publisher to delete.
+            require(not any((self.esp / p).exists() for p in ('limine/limine.conf', 'boot/limine.conf', 'boot/limine/limine.conf',
+                        'EFI/BOOT/limine.conf', 'EFI/limine/limine.conf')), 'ambiguous Limine config location')
+            self.limine_prefix = token(cfg.get('CUSTOM_UKI_NAME') or self.machine, r'[a-z0-9]+', 'Limine UKI name')
+            self.limine_names = {}
+            for pkg in self.pkgs:
+                require(not present(self.boot / self.machine / pkg), 'mixed legacy kernel and UKI publication')
+                base = self.limine_prefix + '_' + pkg
+                self.limine_names[base + '.efi'] = self.pkgs[pkg]
+                if cfg.get('MKINITCPIO_FALLBACK') in ('yes', pkg):
+                    self.limine_names[base + '-fallback.efi'] = self.pkgs[pkg]
+                else:
+                    require(not present(self.esp / 'EFI/Linux' / (base + '-fallback.efi')), 'stale Limine fallback UKI')
+            require(stub.casefold() in {('/EFI/Linux/' + n).casefold() for n in self.limine_names},
+                    'booted UKI is not a configured Limine rebuild target')
+
+    def live(self):
+        if not self.systemd:
+            conf = self.esp / 'limine.conf'
+            trusted(conf)
+            volume = r'(?:boot\(\)|(?:uuid|guid)\(' + re.escape(self.partuuid) + r'\))'
+            entries = re.findall(r'^\s*(?:path|efi_path):\s*' + volume + r':/EFI/Linux/([\w.+-]+\.efi)(?:#([0-9a-f]+))?\s*$',
+                                 conf.read_text(), re.I | re.M)
+            require(set(self.limine_names) <= {n for n, _ in entries}, 'Limine menu does not reference every configured UKI on its boot volume')
+            for name, digest in set(entries):
+                if name in self.limine_names and digest:
+                    with (self.esp / 'EFI/Linux' / name).open('rb') as f:
+                        require(hashlib.file_digest(f, 'blake2b').hexdigest() == digest.lower(), f'Limine checksum mismatch: {name}')
+            return {self.esp / 'EFI/Linux' / name: kernel for name, kernel in self.limine_names.items()}
+        entries = STORE / 'entries'
+        trusted(entries)
+        live = {v[1] for line in entries.read_text().splitlines() if len(v := line.split('\t')) >= 2 and v[0] == 'omarchy'}
+        images = {}
+        for k in self.pkgs:
+            link = STORE / 'current' / k
+            trusted(link, symlink=True)
+            target = token(os.readlink(link), r'\.\./images/' + re.escape(k) + r'-[0-9a-f]{12}', 'current boot-store link')
+            images[self.boot / 'EFI/Linux' / (self.prefix + Path(target).name + '.efi')] = self.pkgs[k]
+        require(live == {p.name for p in images}, 'Omarchy live entries disagree with current boot-store images')
+        loader = self.esp / 'loader/loader.conf'
+        trusted(loader)
+        defaults = re.findall(r'^default\s+(\S+)\s*$', loader.read_text(), re.M)
+        require(len(defaults) == 1 and defaults[0] in live, 'loader default is not an Omarchy live UKI')
+        return images
+
+    def published(self):
+        files = set((self.boot / 'EFI/Linux').glob(self.prefix + '*.efi*'))
+        require(len(files) <= 16 and all(re.fullmatch(re.escape(self.prefix) + r'[\w.+-]+-[0-9a-f]{12}\.efi', p.name) for p in files),
+                'unexpected or excessive published UKIs; refusing an unbounded backup')
+        return files
+
+    def backups(self, live):
+        if not self.systemd:
+            return [*live, self.esp / 'limine.conf', self.esp / 'limine.conf.old']
+        published = self.published()
+        paths = [*published, *(STORE / 'published' / (p.name + '.key') for p in published),
+                 STORE / 'entries', self.esp / 'loader/loader.conf']
+        for k in self.pkgs:
+            link = STORE / 'current' / k
+            # GC can remove the former current store object. No traversal of snapshot history or signing keys.
+            image = STORE / 'images' / Path(os.readlink(link)).name
+            paths.extend(image / n for n in ('vmlinuz', 'initramfs.img', 'manifest'))
+            paths.append(link)
+        return paths
+
+
+def data_offset(f):
+    """Skip optional, uncompressed early newc (microcode) before the main archive."""
+    if f.read(6) not in (b'070701', b'070702'):
+        f.seek(0)
+        return
+    f.seek(0)
+    while True:
+        header = f.read(110)
+        require(header[:6] in (b'070701', b'070702') and len(header) == 110, 'invalid early cpio')
+        size, length = int(header[54:62], 16), int(header[94:102], 16)
+        require(1 <= length <= 4096, 'invalid cpio filename')
+        name = f.read(length)
+        f.seek((-f.tell()) % 4 + size, 1)
+        f.seek((-f.tell()) % 4, 1)
+        if name == b'TRAILER!!!\0':
+            break
+    # An uncompressed main archive alone is also valid.
+    while chunk := f.read(512):
+        rest = chunk.lstrip(b'\0')
+        if rest:
+            f.seek(-len(rest), 1)
+            return
+    f.seek(0)
+
+
+def verify(image, kernel, expected, tmp):
+    trusted(image)
+    require(image.is_file() and 0 < image.stat().st_size <= 1024**3, 'invalid or excessive UKI size')
+    with tempfile.TemporaryDirectory(dir=tmp) as work:
+        work = Path(work)
+        command('objcopy', '-O', 'binary', '--only-section=.linux', image, work / 'vmlinuz')
+        require(kernel.stat().st_size and filecmp.cmp(kernel, work / 'vmlinuz', shallow=False),
+                f'published {image.name} does not contain the installed kernel')
+        initrd = work / 'initrd'
+        command('objcopy', '-O', 'binary', '--only-section=.initrd', image, initrd)
+        base = {'usr/lib/omarchy-splash/answer': STOCK / 'answer', UI + 'Password.qml': STOCK / 'ui/Password.qml',
+                UI + 'Splash.qml': (expected or STOCK / 'ui') / 'Splash.qml'}
+        local_encrypt = Path('/etc/initcpio/hooks/encrypt')
+        base['hooks/encrypt'] = local_encrypt if present(local_encrypt) else Path('/usr/lib/initcpio/hooks/encrypt')
+        names = {*base, RUNTIME, *(UI + n for n in SKIN)}
+        patterns = ['--include=hooks/*', '--include=usr/lib/omarchy-splash/answer', '--include=usr/lib/omarchy-splash/ui/*']
+        with initrd.open('rb', buffering=0) as f:
+            data_offset(f)
+            command('bsdtar', '-xf', '-', '--no-same-owner', '--no-same-permissions', *patterns, cwd=work, stdin=f)
+        for name in names:
+            path = work / name
+            require(not path.is_symlink(), f'linked initramfs payload: {name}')
+        if expected:
+            base.update({UI + n: expected / n for n in SKIN})
+            base[RUNTIME] = Path('/etc/initcpio/hooks') / NAME
+        else:
+            require(not any(present(work / n) for n in (RUNTIME, *(UI + n for n in SKIN))), 'stock image still contains package payload')
+        for name, source in base.items():
+            require((work / name).is_file() and filecmp.cmp(work / name, source, shallow=False),
+                    f'published {image.name}: {name} missing or differs from expected contents')
+
+
+class Backup:
+    def __init__(self, paths, directory):
+        self.dir = directory
+        self.records = {}
+        total = 0
+        for path in dict.fromkeys(paths):
+            trusted(path.parent)
+            rec = None
+            if present(path):
+                link = path.parent == STORE / 'current'
+                trusted(path, symlink=link)
+                if link:
+                    rec = {'link': os.readlink(path)}
+                else:
+                    require(path.is_file(), f'cannot back up special file {path}')
+                    total += path.stat().st_size
+                    require(total <= 8 * 1024**3, 'rollback set exceeds 8 GiB')
+                    file = str(len(self.records))
+                    command('cp', '--reflink=auto', '--preserve=mode,timestamps', '--', path, directory / file)
+                    rec = {'file': file}
+            self.records[str(path)] = rec
+        (directory / 'manifest.json').write_text(json.dumps(self.records, indent=2))
+
+    def restore(self):
+        for name, rec in self.records.items():
+            path = Path(name)
+            if rec is None:
+                path.unlink(missing_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            trusted(path.parent)
+            if 'file' in rec and path.is_file() and not path.is_symlink():
+                saved = self.dir / rec['file']
+                if filecmp.cmp(path, saved, shallow=False):
+                    continue
+                if shutil.disk_usage(path.parent).free < saved.stat().st_size + 65536:
+                    # A FAT volume may have room for one UKI, not two. The saved copy
+                    # survives off-volume until the entire restore has completed.
+                    path.unlink()
+            with tempfile.TemporaryDirectory(prefix='.restore-', dir=path.parent) as d:
+                staged = Path(d) / 'file'
+                if 'link' in rec:
+                    staged.symlink_to(rec['link'])
+                else:
+                    command('cp', '--reflink=auto', '--preserve=mode,timestamps', '--', self.dir / rec['file'], staged)
+                os.replace(staged, path)
+
+
+@contextlib.contextmanager
+def lock(path):
+    trusted(path.parent)
+    fd = os.open(path, os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        require(os.fstat(fd).st_uid == 0 and stat.S_ISREG(os.fstat(fd).st_mode), 'untrusted lock file')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def prepare_skin(work):
+    prepare = ASSETS / 'artwork/prepare'
+    trusted(prepare)
+    result = command(prepare, STOCK / 'ui/Splash.qml', '/usr/share/omarchy', '/sys', work / 'skin', check=False)
+    require(result.returncode in (0, 1), 'could not prepare compatible artwork')
+    return work / 'skin' if result.returncode == 0 else None
+
+
+def check_config():
+    if present(CONF):
+        trusted(CONF)
+        require(CONF.is_file() and CONF.read_bytes() == DROPIN, f'foreign config at {CONF}; inspect and move it aside first')
+    if present(REQUESTED):
+        trusted(REQUESTED)
+        require(REQUESTED.is_file() and REQUESTED.read_bytes() == b'1\n', f'foreign state file: {REQUESTED}')
+
+
+def check_conflicts():
+    conflicts = [Path('/etc/initcpio/install/local-xps-splash'), Path('/etc/mkinitcpio.conf.d/zz-local-xps-splash.conf'),
+                 Path('/etc/initcpio/xps-splash')]
+    for p in (Path('/etc/mkinitcpio.conf'), *CONF.parent.glob('*.conf')):
+        if p != CONF and p.exists() and re.search(r'\b(?:local-xps-splash|omarchy-native-boot-logo)\b', p.read_text()):
+            conflicts.append(p)
+    found = ', '.join(str(p) for p in dict.fromkeys(conflicts) if present(p))
+    require(not found, f'existing splash customization ({found}): back it up, disable it and restore a bootable stock image first')
+
+
+def probe():
+    errors = []
+    for check in (check_config, check_conflicts):
+        try:
+            check()
+        except (Refusal, OSError) as exc:
+            errors.append(str(exc))
+    if present(STATE / 'rollback'):
+        errors.append(f'interrupted transaction at {STATE}/rollback')
+    try:
+        with tempfile.TemporaryDirectory(dir='/run') as temp:
+            print('Artwork:', 'compatible' if prepare_skin(Path(temp)) else 'stock fallback')
+    except (Refusal, OSError) as exc:
+        errors.append(str(exc))
+    print('Managed backend:', output('omarchy-boot-backend', '--managed'))
+    try:
+        targets = Targets({})
+        images = targets.live()
+        for path in images:
+            trusted(path)
+            require(path.is_file() and path.stat().st_size, f'missing UKI: {path}')
+            print('Published UKI:', path)
+    except (Refusal, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        errors.append(str(exc))
+    require(not errors, '\n'.join(errors))
+
+
+def apply(action):
+    journal = STATE / 'rollback'
+    require(not present(journal), f'interrupted transaction: inspect and recover {journal} before retrying')
+    old = present(CONF)
+    check_config()
+    if action != 'enable' and not old and not present(REQUESTED):
+        print('Not enabled; no boot files changed.')
+        return
+    check_conflicts()
+    trusted(CONF.parent)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    trusted(STATE)
+    with tempfile.TemporaryDirectory(dir=STATE) as work, contextlib.ExitStack() as locks:
+        work = Path(work)
+        expected = prepare_skin(work) if action != 'disable' else None
+        backend = output('omarchy-boot-backend', '--managed')
+        extra = {}
+        wrapper = []
+        if backend == 'systemd-boot':
+            for key, name in [('OMARCHY_BOOT_REBUILD_LOCK', 'omarchy-boot-rebuild.lock'), ('OMARCHY_BOOT_LOCK', 'omarchy-boot.lock')]:
+                locks.enter_context(lock(Path('/run') / name))
+                extra[key] = str(work / name)
+        elif backend == 'limine':
+            mutex = Path('/run/lock/boot-partition.lock')
+            locks.enter_context(lock(mutex))
+            # Keep other publishers outside the entire transaction. The managed rebuilder takes
+            # this same hard-coded mutex internally; give only its child namespace a private inode.
+            private = work / 'boot-partition.lock'
+            private.touch()
+            wrapper = ['unshare', '--mount', '--propagation', 'private', '--', '/bin/sh', '-ec',
+                       'mount --bind "$1" "$2"; shift 2; exec "$@"', 'rebuild', private, mutex]
+        target = Targets(extra)
+        require(target.backend == backend, 'managed boot backend changed during discovery')
+        live = target.live()
+        def stamp(p):
+            s = p.stat()
+            return s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size
+        before = {p: stamp(p) for p in live}
+        for image in live:
+            trusted(image)
+            require(image.is_file() and image.stat().st_size, 'missing existing UKI; restore a bootable installation first')
+        published = target.published() if target.systemd else set()
+        # Record names only; never copy boot-store history. Only current objects can lose
+        # their last reference during this rebuild and need backing up.
+        existing = {d.name for d in (STORE / 'images').iterdir()} if target.systemd else set()
+        paths = [*target.backups(live), CONF, REQUESTED]
+        journal.mkdir(mode=0o700)
+        try:
+            backup = Backup(paths, journal)
+        except BaseException:
+            shutil.rmtree(journal)
+            raise
+        try:
+            if action == 'disable':
+                CONF.unlink(missing_ok=True)
+            elif not old:
+                with CONF.open('xb') as f:
+                    f.write(DROPIN)
+                CONF.chmod(0o644)
+            if target.systemd:
+                # Even identical reproducible content must be republished and checked by this invocation.
+                for p in live:
+                    (STORE / 'published' / (p.name + '.key')).unlink(missing_ok=True)
+            command(*wrapper, 'omarchy-boot-rebuild', *target.pkgs, extra=extra)
+            if target.systemd:
+                command('omarchy-boot-sync', 'verify', extra=extra)
+            for image, kernel in target.live().items():
+                require(image not in before or stamp(image) != before[image], f'backend did not republish {image.name}')
+                verify(image, kernel, expected, work)
+            if action == 'disable':
+                REQUESTED.unlink(missing_ok=True)
+            elif not present(REQUESTED):
+                REQUESTED.write_bytes(b'1\n')
+        except BaseException:
+            try:
+                # Free space occupied only by the failed new UKIs before restoring old files.
+                if target.systemd:
+                    for image in set((target.boot / 'EFI/Linux').glob(target.prefix + '*.efi*')) - published:
+                        image.unlink()
+                        (STORE / 'published' / (image.name + '.key')).unlink(missing_ok=True)
+                    for d in (STORE / 'images').iterdir():
+                        if d.name not in existing and any(re.fullmatch(re.escape(k) + r'-[0-9a-f]{12}(?:\.new)?', d.name) for k in target.pkgs):
+                            for filename in ('vmlinuz', 'initramfs.img', 'manifest'):
+                                (d / filename).unlink(missing_ok=True)
+                            d.rmdir()
+                backup.restore()
+            except BaseException as error:
+                raise Refusal(f'ROLLBACK INCOMPLETE; do not reboot. Preserved {journal}: {error}') from error
+            shutil.rmtree(journal)
+            print('Rebuild or verification failed; restored previous boot files and configuration.', file=sys.stderr)
+            raise
+        shutil.rmtree(journal)
+    print('Verified published UKIs: ' + ('native firmware artwork.' if expected else
+          'stock Omarchy splash (disabled).' if action == 'disable' else 'stock fallback; no native artwork active.'))
+
+
+def main():
+    require(len(sys.argv) == 2 and sys.argv[1] in ('probe', 'enable', 'disable', 'refresh'),
+            f'usage: {NAME} probe|enable|disable|refresh')
+    require(os.geteuid() == 0, 'run this command as root')
+    os.chdir('/')
+    os.umask(0o077)
+    if sys.argv[1] == 'probe':
+        probe()
+        return
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    with lock(Path('/run') / (NAME + '.lock')):
+        apply(sys.argv[1])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Refusal, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f'{NAME}: {exc}')
