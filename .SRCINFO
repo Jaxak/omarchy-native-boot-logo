@@ -1,10 +1,9 @@
 pkgbase = omarchy-native-boot-logo
 	pkgdesc = Keep the firmware logo on the Omarchy disk-unlock screen and desktop startup cover
 	pkgver = 0.1.0
-	pkgrel = 1
+	pkgrel = 2
 	arch = any
 	license = MIT
-	license = LicenseRef-Unspecified
 	depends = omarchy
 	depends = omarchy-settings
 	depends = bash
@@ -18,6 +17,6 @@ pkgbase = omarchy-native-boot-logo
 	depends = util-linux
 	options = !debug
 	source = omarchy-native-boot-logo-0.1.0.tar
-	sha256sums = a70a97f564b6b29a6883d3a916e5c4bab6f5afe4b9bdf6a2091ff10d553441be
+	sha256sums = 90cd4daceddc414447e232e05fe5b4086e875d0fd0c3af0f672a3c9718a8d76e
 
 pkgname = omarchy-native-boot-logo

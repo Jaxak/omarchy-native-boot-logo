@@ -11,3 +11,7 @@ __pycache__/
 /firmware-logo.*
 *.efi
 /initramfs*.img
+
+# Local coding agent directories
+.pi/
+.omp/
