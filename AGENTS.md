@@ -1,8 +1,8 @@
-# Development guidelines
+# Правила разработки
 
-Read [the intended boot sequence](Readme.md#intended-boot-sequence) before changing either splash stage. The handoff is part of the interface: check both frames at the same output size and scale.
+Перед изменением экрана разблокировки или заставки рабочего стола прочитайте раздел [«Как выглядит загрузка»](README.md#как-выглядит-загрузка). Переход между экранами — часть интерфейса. Сравните обе заставки при одинаковом разрешении и масштабе экрана.
 
-- Keep password entry, verification and retries in Omarchy's stock unlock path. The shared visual component needs progress and screen geometry, never the passphrase.
-- Discover firmware artwork, display geometry and the active boot backend on the target system. Keep the original splash usable when the firmware image is missing or an upstream layout is incompatible.
-- Build as an unprivileged user. Stage package contents under `pkgdir`; building must not change the running desktop or its boot images.
-- Exercise installation, failed rebuild and removal in a disposable system. Verify the published boot image and the restored stock prompt before treating rollback as working.
+- Оставляйте ввод и проверку пароля, а также повторные попытки штатному механизму разблокировки Omarchy. Общему компоненту оформления передавайте значение индикатора и геометрию экрана, но не парольную фразу.
+- Определяйте логотип прошивки, геометрию экрана и активный загрузчик на целевой машине. Если изображения нет или шаблон заставки Omarchy несовместим, штатная заставка должна по-прежнему работать.
+- Собирайте пакет от обычного пользователя. Размещайте файлы пакета в `pkgdir`. Сборка не должна менять работающий рабочий стол или загрузочные образы системы.
+- Проверяйте установку, сбой при пересборке и удаление пакета в одноразовой тестовой системе. Считайте откат рабочим только после проверки записанного загрузочного образа и восстановленного штатного экрана ввода пароля.

@@ -1,0 +1,9 @@
+[Trigger]
+Type = Package
+Operation = Upgrade
+Target = omarchy-native-boot-logo
+
+[Action]
+Description = Refreshing the native boot logo if enabled...
+When = PostTransaction
+Exec = /usr/bin/omarchy-native-boot-logo refresh

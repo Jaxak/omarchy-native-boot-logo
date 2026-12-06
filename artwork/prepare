@@ -1,0 +1,162 @@
+#!/usr/bin/python -I
+"""prepare EARLY_SPLASH_QML OMARCHY_ROOT SYSFS OUTPUT (new directory).
+
+Exit 0: complete prepared pair. 1: unsupported target; retain stock. 2: error.
+"""
+
+import errno
+import hashlib
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+ASSETS = Path(__file__).resolve().parent
+COVER = 'shell/startup-cover.qml'
+LAUNCHER = 'bin/omarchy-launch-shell'
+# The patches remove named QML items. Even a successful patch cannot tell us if
+# an unreviewed upstream revision uses one of those IDs outside a hunk.
+SPLASH_HASH = 'f11d37eea0fecc36b53fc2ab4027c4f8af7bc993da154e7efc78256dafe21647'
+COVER_HASH = 'b935362ca881daab0d3447e0c71293ff0cd8b35c262db60eb14c77778454dd04'
+MAX_BITMAP = 32 * 1024 * 1024
+
+
+class Unsupported(ValueError):
+    pass
+
+
+def require(test, reason):
+    if not test:
+        raise Unsupported(reason)
+
+
+def target(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise Unsupported(f'missing {path.name}') from None
+
+
+def number(path):
+    raw = target(path).strip()
+    require(re.fullmatch(rb'[0-9]{1,10}', raw), f'invalid {path.name}')
+    return int(raw)
+
+
+def bitmap(path):
+    # BGRT uses a packed 24- or 32-bit bitmap. Accept only a BITMAPINFOHEADER
+    # with complete, uncompressed, padded rows. Never pass arbitrary firmware data
+    # or attachments/trailing bytes to an image decoder during password entry.
+    try:
+        with path.open('rb') as stream:
+            image = stream.read(MAX_BITMAP + 1)
+    except FileNotFoundError:
+        raise Unsupported('missing BGRT image') from None
+    require(54 <= len(image) <= MAX_BITMAP and image[:2] == b'BM', 'invalid bitmap')
+    size, reserved, offset, dib, width, height, planes, bits, compression, pixels = struct.unpack_from('<IIIIiiHHII', image, 2)
+    require(image[46:54] == bytes(8), 'unexpected color table in BGRT')
+    require(size == len(image) and reserved == 0 and dib == 40 and offset == 54
+            and planes == 1 and bits in (24, 32) and compression == 0
+            and 0 < width <= 16384 and 0 < abs(height) <= 16384, 'unsupported BGRT bitmap')
+    stride = ((bits // 8) * width + 3) & ~3
+    require(len(image) == offset + stride * abs(height) and pixels in (0, len(image) - offset), 'invalid bitmap size')
+    return image, width, abs(height)
+
+
+def geometry(sysfs):
+    fb = sysfs / 'class/graphics/fb0'
+    if (fb / 'rotate').exists():
+        require(number(fb / 'rotate') == 0, 'rotated framebuffer')
+    # A virtual framebuffer may include additional scanout buffers. Prefer its
+    # current visible mode, then an unambiguous listed mode; do not assume its
+    # virtual height describes the panel when a visible mode is available.
+    fmt = rb'[A-Z]:([0-9]{1,5})x([0-9]{1,5})[pi]-[0-9]+'
+    for attr in ('mode', 'modes'):
+        if (fb / attr).exists():
+            lines = set((fb / attr).read_bytes().splitlines()) - {b''}
+            if len(lines) == 1 and (m := re.fullmatch(fmt, lines.pop())):
+                return tuple(map(int, m.groups()))
+    # Without active fbdev geometry, prefer the native mode of a unique built-in
+    # panel, or a sole connected output. Do not guess between external displays.
+    connectors = [c for c in (sysfs / 'class/drm').glob('card*-*')
+                  if (c / 'status').is_file() and (c / 'status').read_bytes().strip() == b'connected']
+    internal = [c for c in connectors if re.fullmatch(r'card\d+-(?:eDP|LVDS|DSI)-\d+', c.name)]
+    choices = internal or connectors
+    if choices:
+        require(len(choices) == 1, 'ambiguous display geometry')
+        modes = target(choices[0] / 'modes').splitlines()
+        m = modes and re.fullmatch(rb'([0-9]{1,5})x([0-9]{1,5})', modes[0])
+    else:
+        m = re.fullmatch(rb'([0-9]{1,5}),([0-9]{1,5})', target(fb / 'virtual_size').strip())
+    require(m, 'no usable display geometry')
+    return tuple(map(int, m.groups()))
+
+
+def firmware(sysfs):
+    bgrt = sysfs / 'firmware/acpi/bgrt'
+    require(number(bgrt / 'version') == 1 and number(bgrt / 'type') == 0, 'unsupported BGRT')
+    require(number(bgrt / 'status') == 1, 'BGRT not displayed or rotated')
+    x, y = number(bgrt / 'xoffset'), number(bgrt / 'yoffset')
+    image, w, h = bitmap(bgrt / 'image')
+    sw, sh = geometry(sysfs)
+    require(x + w <= sw <= 32768 and y + h <= sh <= 32768, 'BGRT outside display bounds')
+    return image, w, h, sw, sh, x, y
+
+
+def prepare(early, omarchy, sysfs, output):
+    try:
+        image, w, h, sw, sh, x, y = firmware(sysfs)
+    except OSError as exc:
+        # Lockdown, firmware read errors and display hot-unplug all mean
+        # optional artwork is unavailable, not that the stock boot is broken.
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENODEV,
+                         errno.ENXIO, errno.EIO, errno.EISDIR, errno.ENOTDIR):
+            raise Unsupported('firmware or display attributes unavailable') from exc
+        raise
+
+    launcher = target(omarchy / LAUNCHER)
+    arg = b'"$OMARCHY_PATH/shell/startup-cover.qml"'
+    require(launcher.count(arg) == 1 and b'quickshell -n -p ' + arg + b' &' in launcher, 'unsupported launcher')
+    autostart = target(omarchy / 'default/hypr/autostart.lua').splitlines()
+    require(sum(line.strip() == b'hl.exec_cmd("omarchy-launch-shell")' for line in autostart) == 1, 'unsupported autostart')
+    splash = target(early)
+    cover = target(omarchy / COVER)
+    require(hashlib.sha256(splash).hexdigest() == SPLASH_HASH and hashlib.sha256(cover).hexdigest() == COVER_HASH,
+            'unrecognized Omarchy layout revision')
+
+    if os.path.lexists(output):
+        raise FileExistsError(f'output exists: {output}')
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        stage = Path(temp) / 'assets'
+        stage.mkdir()
+        for name, data, patch in [('Splash.qml', splash, 'visual.patch'), ('startup-cover.qml', cover, 'cover.patch')]:
+            src = stage / name
+            src.write_bytes(data)
+            subprocess.run(['/usr/bin/patch', '--batch', '--silent', '--forward', '--fuzz=0', '--no-backup-if-mismatch',
+                            '--reject-file=-', str(src), str(ASSETS / patch)], check=True,
+                           env={'PATH': '/usr/bin', 'LC_ALL': 'C'})
+        qml = (ASSETS / 'NativeBootFace.qml.in').read_text()
+        for key, value in dict(SCREEN_W=sw, SCREEN_H=sh, LOGO_W=w, LOGO_H=h, OFFSET_X=x, OFFSET_Y=y).items():
+            qml = qml.replace('@' + key + '@', str(value))
+        (stage / 'NativeBootFace.qml').write_text(qml)
+        (stage / 'firmware-logo.bmp').write_bytes(image)
+        (stage / 'stock.sha256').write_text(f'{COVER_HASH}  {COVER}\n{hashlib.sha256(launcher).hexdigest()}  {LAUNCHER}\n')
+        stage.rename(output)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 5:
+        print('Usage: prepare EARLY_SPLASH_QML OMARCHY_ROOT SYSFS OUTPUT', file=sys.stderr)
+        sys.exit(2)
+    try:
+        prepare(*map(Path, sys.argv[1:]))
+    except Unsupported as exc:
+        print(f'omarchy-native-boot-logo: {exc}; keeping stock splash', file=sys.stderr)
+        sys.exit(1)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f'omarchy-native-boot-logo: could not prepare artwork: {exc}', file=sys.stderr)
+        sys.exit(2)

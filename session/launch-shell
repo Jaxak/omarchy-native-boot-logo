@@ -1,0 +1,25 @@
+#!/usr/bin/bash
+# Never make an optional cover a prerequisite for starting the desktop.
+set -u
+omarchy=${OMARCHY_PATH:-/usr/share/omarchy}
+launcher=$omarchy/bin/omarchy-launch-shell
+boot=/run/omarchy-native-boot-logo
+stock() { exec "$launcher" "$@"; }
+[[ -d $boot && -n ${XDG_RUNTIME_DIR:-} ]] || stock "$@"
+# A boot image may outlive the version of Omarchy from which it was built.
+(cd -- "$omarchy" && sha256sum --status -c "$boot/stock.sha256") || stock "$@"
+script=$(<"$launcher") || stock "$@"
+from='quickshell -n -p "$OMARCHY_PATH/shell/startup-cover.qml"'
+to='quickshell -n -p "$XDG_RUNTIME_DIR/omarchy-native-boot-logo/startup-cover.qml"'
+[[ $script == *"$from"* && ${script#*"$from"} != *"$from"* ]] || stock "$@"
+# Quickshell resolves qs.Commons relative to its config. All visual inputs
+# come from this boot, not from the current user or a previous cached build.
+cover=$XDG_RUNTIME_DIR/omarchy-native-boot-logo
+mkdir -pm 0700 -- "$cover" || stock "$@"
+for file in NativeBootFace.qml firmware-logo.bmp; do
+  [[ -r $boot/$file ]] && ln -sfnT -- "$boot/$file" "$cover/$file" || stock "$@"
+done
+ln -sfnT -- "$omarchy/shell/Commons" "$cover/Commons" || stock "$@"
+# Keep the entry point here (a symlink can resolve the config root back to /run).
+install -m 0600 -- "$boot/startup-cover.qml" "$cover/startup-cover.qml" || stock "$@"
+exec /usr/bin/bash -c "${script/"$from"/"$to"}" "$launcher" "$@"

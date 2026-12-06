@@ -1,0 +1,22 @@
+pkgbase = omarchy-native-boot-logo
+	pkgdesc = Keep the firmware logo on the Omarchy disk-unlock screen and desktop startup cover
+	pkgver = 0.1.0
+	pkgrel = 2
+	arch = any
+	license = MIT
+	depends = omarchy
+	depends = omarchy-settings
+	depends = bash
+	depends = python
+	depends = mkinitcpio
+	depends = patch
+	depends = coreutils
+	depends = systemd
+	depends = libarchive
+	depends = binutils
+	depends = util-linux
+	options = !debug
+	source = omarchy-native-boot-logo-0.1.0.tar
+	sha256sums = 90cd4daceddc414447e232e05fe5b4086e875d0fd0c3af0f672a3c9718a8d76e
+
+pkgname = omarchy-native-boot-logo

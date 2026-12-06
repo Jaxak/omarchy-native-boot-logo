@@ -1,0 +1,39 @@
+import QtQuick
+
+// prepare substitutes only bounded integers decoded from this machine's BGRT.
+Item {
+  id: face
+  required property bool showProgress
+  required property real progress
+  property real splashUnit: 1  // Desktop logical pixels per boot logical pixel.
+  readonly property real controlY: height * 2 / 3
+  readonly property real fieldWidth: Math.min(240 * splashUnit, width * 0.6)
+  // Keep the field and bar on-screen even with an off-centre firmware logo.
+  readonly property real margin: Math.min(width / 2, Math.max(fieldWidth, 150 * splashUnit) / 2)
+  readonly property real axis: Math.max(margin, Math.min(width - margin, logo.x + logo.width / 2))
+
+  Image {
+    id: logo
+    readonly property real unit: Math.min(face.width / @SCREEN_W@, face.height / @SCREEN_H@)
+    source: "firmware-logo.bmp"
+    width: @LOGO_W@ * unit
+    height: @LOGO_H@ * unit
+    x: (face.width - @SCREEN_W@ * unit) / 2 + @OFFSET_X@ * unit
+    y: (face.height - @SCREEN_H@ * unit) / 2 + @OFFSET_Y@ * unit
+  }
+
+  Rectangle {
+    visible: face.showProgress
+    width: 150 * face.splashUnit
+    height: 10 * face.splashUnit
+    x: face.axis - width / 2
+    y: face.controlY - height / 2
+    color: "#161616"
+
+    Rectangle {
+      width: Math.max(1, Math.round(150 * face.progress)) * face.splashUnit
+      height: parent.height
+      color: "#dddddd"
+    }
+  }
+}

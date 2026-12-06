@@ -3,8 +3,15 @@
 /pkg/
 *.pkg.tar*
 *.src.tar*
+/omarchy-native-boot-logo-*.tar
+/omarchy-native-boot-logo-*.tar.tmp
+__pycache__/
 
 # Machine-local firmware and boot images
 /firmware-logo.*
 *.efi
 /initramfs*.img
+
+# Local coding agent directories
+.pi/
+.omp/

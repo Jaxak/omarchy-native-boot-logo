@@ -1,0 +1,28 @@
+#!/usr/bin/bash
+# Omarchy's Lua bootstrap searches $HOME/.config (not XDG_CONFIG_HOME).
+set -eu
+usage() { echo 'Usage: native-boot-logo-user enable|disable|status' >&2; exit 2; }
+[[ $# == 1 ]] || usage
+link=$HOME/.config/default/hypr/autostart.lua
+target=/usr/share/omarchy-native-boot-logo/session/autostart.lua
+owned() { [[ -L $link && $(readlink -- "$link") == "$target" ]]; }
+case $1 in
+  status)
+    if owned; then echo 'Desktop integration: enabled'
+    elif [[ -e $link || -L $link ]]; then echo "Desktop integration: another autostart override owns $link"
+    else echo 'Desktop integration: disabled'; fi ;;
+  enable|disable)
+    (( EUID != 0 )) || { echo 'Run as the desktop user, without sudo.' >&2; exit 1; }
+    if [[ $1 == enable ]]; then
+      if ! owned; then
+        [[ -r $target ]] || { echo 'Package files are missing.' >&2; exit 1; }
+        [[ ! -e $link && ! -L $link ]] || { echo "Not replacing $link; move it aside or integrate the launcher yourself." >&2; exit 1; }
+        mkdir -p -- "${link%/*}"; ln -sT -- "$target" "$link"
+      fi
+      echo 'Desktop integration enabled for the next login.'
+    else
+      if owned; then rm -- "$link"; fi
+      echo 'Desktop integration disabled; unrelated settings were left intact.'
+    fi ;;
+  *) usage ;;
+esac

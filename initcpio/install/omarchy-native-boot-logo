@@ -1,0 +1,43 @@
+#!/bin/bash
+
+build() {
+  # mkinitcpio ignores the build function's return code. Explicitly mark an
+  # I/O/packaging failure so a management command cannot certify that image.
+  local ui=${BUILDROOT:?}/usr/lib/omarchy-splash/ui
+  local assets=/usr/share/omarchy-native-boot-logo/artwork work status name
+  local shared=(NativeBootFace.qml firmware-logo.bmp startup-cover.qml stock.sha256)
+  if [[ ! -f $ui/Splash.qml || -L $ui/Splash.qml ]]; then
+    warning 'omarchy-native-boot-logo: no staged stock splash; leaving image unchanged'
+    return 0
+  fi
+  for name in "${shared[@]}"; do
+    if [[ -e $ui/$name || -L $ui/$name ]]; then
+      warning 'omarchy-native-boot-logo: upstream asset name collision; leaving image unchanged'
+      return 0
+    fi
+  done
+  work=$(mktemp -d -- "$ui/.native-boot.XXXXXXXX") || { (( ++_builderrors )); return 1; }
+  if "$assets/prepare" "$ui/Splash.qml" /usr/share/omarchy /sys "$work/prepared"; then
+    # Same filesystem: replace the stock prompt last by rename (never truncate
+    # it; mkinitcpio may have hardlinked the staged file). No image marker until
+    # both phases were prepared successfully and the runtime hook was included.
+    if ! add_runscript || [[ ! -x $BUILDROOT/hooks/omarchy-native-boot-logo ]] ||
+        ! chmod 0644 "$work"/prepared/* ||
+        ! (cd "$work/prepared" && mv -- "${shared[@]}" "$ui/") ||
+        ! mv -fT -- "$work/prepared/Splash.qml" "$ui/Splash.qml"; then
+      error 'omarchy-native-boot-logo: failed to stage prepared artwork'
+      (( ++_builderrors ))
+    fi
+  else
+    status=$?
+    if (( status != 1 )); then
+      error 'omarchy-native-boot-logo: artwork preparation failed'
+      (( ++_builderrors ))
+    fi
+  fi
+  rm -rf -- "$work" || (( ++_builderrors ))
+}
+
+help() {
+  echo 'Decorate the staged stock Omarchy splash when firmware and both splash layouts are supported.'
+}
